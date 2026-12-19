@@ -38,4 +38,4 @@ Notes:
 - Headless sway uses the pixman renderer by default, so it works without a GPU. Set
   `WLR_RENDERER` to override it.
 
-License: Apache-2.0.
+License: MIT.

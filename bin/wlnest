@@ -1,0 +1,197 @@
+#!/bin/bash
+# wlnest: throwaway Wayland sessions for testing desktop apps without touching your real desktop.
+#
+#   wlnest up [-n NAME] [--niri|--sway] [--size WxH] [--config FILE] [-- CMD...]
+#   wlnest env  [-n NAME]            print export lines: eval "$(wlnest env)"
+#   wlnest run  [-n NAME] CMD...     run a client inside the session
+#   wlnest shot [-n NAME] [FILE]     screenshot the session (grim), default NAME-<time>.png
+#   wlnest type [-n NAME] TEXT       type text into the focused window (wtype)
+#   wlnest msg  [-n NAME] ARGS...    niri msg / swaymsg against the session
+#   wlnest log  [-n NAME]            follow the compositor log
+#   wlnest ls                        list sessions
+#   wlnest down [-n NAME]            stop the session (only the PID wlnest started)
+#
+# --niri (default when a Wayland desktop is running): a nested niri window on your desktop,
+#   so you can watch. --sway (default without one): headless sway, for CI, SSH and Boat VMs.
+# State lives in $XDG_RUNTIME_DIR/wlnest/NAME/ (pid, env, config, log).
+set -euo pipefail
+
+die() { echo "wlnest: $*" >&2; exit 1; }
+base="${XDG_RUNTIME_DIR:-/tmp/wlnest-$(id -u)}/wlnest"
+
+name=default
+parse_name() {
+  if [[ "${1:-}" == -n ]]; then
+    [[ $# -ge 2 ]] || die "-n needs a name"
+    name=$2
+    return 2
+  fi
+  return 0
+}
+
+dir() { echo "$base/$name"; }
+
+alive() {
+  local d; d=$(dir)
+  [[ -f "$d/pid" ]] && kill -0 "$(cat "$d/pid")" 2>/dev/null
+}
+
+load_env() {
+  alive || die "session '$name' is not running (wlnest up -n $name)"
+  # shellcheck disable=SC1091
+  set -a; source "$(dir)/env"; set +a
+  unset DISPLAY
+}
+
+niri_config() {
+  local d=$1 size=$2
+  local w=${size%x*} h=${size#*x}
+  cat <<EOF
+input { keyboard { xkb { layout "us"; }; }; }
+layout { gaps 8; center-focused-column "never"; }
+prefer-no-csd
+hotkey-overlay { skip-at-startup; }
+animations { off; }
+screenshot-path null
+spawn-at-startup "sh" "-c" "env | grep -E '^(WAYLAND_DISPLAY|NIRI_SOCKET)=' > '$d/env.tmp' && mv '$d/env.tmp' '$d/env'"
+// The nested window's size is set by your desktop; ${w}x${h} is a hint for --sway only.
+EOF
+}
+
+sway_config() {
+  local d=$1 size=$2
+  cat <<EOF
+output HEADLESS-1 resolution $size position 0 0
+default_border none
+focus_follows_mouse no
+exec sh -c "env | grep -E '^(WAYLAND_DISPLAY|SWAYSOCK)=' > '$d/env.tmp' && mv '$d/env.tmp' '$d/env'"
+EOF
+}
+
+cmd_up() {
+  local backend="" size=1920x1080 config="" extra=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -n) name=$2; shift 2 ;;
+      --niri) backend=niri; shift ;;
+      --sway) backend=sway; shift ;;
+      --size) size=$2; shift 2 ;;
+      --config) config=$2; shift 2 ;;
+      --) shift; extra=("$@"); break ;;
+      *) die "up: unknown argument $1" ;;
+    esac
+  done
+  [[ "$size" =~ ^[0-9]+x[0-9]+$ ]] || die "--size wants WxH"
+  if [[ -z "$backend" ]]; then
+    if [[ -n "${WAYLAND_DISPLAY:-}" ]] && command -v niri >/dev/null; then backend=niri; else backend=sway; fi
+  fi
+  command -v "$backend" >/dev/null || die "$backend is not installed"
+  alive && die "session '$name' is already running (wlnest down -n $name)"
+
+  local d; d=$(dir)
+  rm -rf "$d"; mkdir -p "$d"; chmod 700 "$d"
+  echo "$backend" >"$d/backend"
+  if [[ -n "$config" ]]; then
+    # Your config plus the line that records the session's environment.
+    cp "$config" "$d/config"
+    if [[ $backend == niri ]]; then niri_config "$d" "$size" | grep spawn-at-startup >>"$d/config"
+    else sway_config "$d" "$size" | grep '^exec' >>"$d/config"; fi
+  elif [[ $backend == niri ]]; then niri_config "$d" "$size" >"$d/config"
+  else sway_config "$d" "$size" >"$d/config"; fi
+
+  if [[ $backend == niri ]]; then
+    niri validate -c "$d/config" >/dev/null 2>"$d/validate.log" || die "niri config invalid: $(cat "$d/validate.log")"
+    [[ -n "${WAYLAND_DISPLAY:-}" ]] || die "--niri runs as a window on a Wayland desktop; use --sway headless"
+    setsid niri -c "$d/config" >"$d/log" 2>&1 </dev/null &
+  else
+    sway -C -c "$d/config" >/dev/null 2>&1 || true
+    env -u WAYLAND_DISPLAY -u DISPLAY -u SWAYSOCK WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 \
+      WLR_RENDERER="${WLR_RENDERER:-pixman}" setsid sway -c "$d/config" >"$d/log" 2>&1 </dev/null &
+  fi
+  echo $! >"$d/pid"
+
+  for _ in $(seq 100); do
+    [[ -f "$d/env" ]] && break
+    kill -0 "$(cat "$d/pid")" 2>/dev/null || { tail -20 "$d/log" >&2; die "$backend exited at start"; }
+    sleep 0.1
+  done
+  [[ -f "$d/env" ]] || { cmd_down; die "$backend did not come up in 10 s (log: $d/log)"; }
+  echo "wlnest: '$name' up ($backend, pid $(cat "$d/pid"))"
+  sed 's/^/  /' "$d/env"
+  if [[ ${#extra[@]} -gt 0 ]]; then cmd_run "${extra[@]}"; fi
+}
+
+cmd_env() {
+  alive || die "session '$name' is not running"
+  sed 's/^/export /' "$(dir)/env"
+  echo "unset DISPLAY"
+}
+
+cmd_run() {
+  [[ $# -gt 0 ]] || die "run: no command"
+  load_env
+  local log; log="$(dir)/run-$(basename "$1")-$$.log"
+  setsid "$@" >"$log" 2>&1 </dev/null &
+  echo "wlnest: started $1 (pid $!, log $log)"
+}
+
+cmd_shot() {
+  load_env
+  local f=${1:-$name-$(date +%H%M%S).png}
+  grim "$f"
+  echo "$f"
+}
+
+cmd_type() {
+  load_env
+  wtype "$@"
+}
+
+cmd_msg() {
+  load_env
+  if [[ "$(cat "$(dir)/backend")" == niri ]]; then niri msg "$@"; else swaymsg "$@"; fi
+}
+
+cmd_log() {
+  [[ -f "$(dir)/log" ]] || die "no log for '$name'"
+  tail -f "$(dir)/log"
+}
+
+cmd_ls() {
+  [[ -d "$base" ]] || return 0
+  local n; shopt -s nullglob
+  for n in "$base"/*/; do
+    n=$(basename "$n")
+    name=$n
+    if alive; then echo "$n $(cat "$(dir)/backend") pid $(cat "$(dir)/pid") up"
+    else echo "$n $(cat "$(dir)/backend" 2>/dev/null) down"; fi
+  done
+}
+
+cmd_down() {
+  local d; d=$(dir)
+  [[ -f "$d/pid" ]] || die "no session '$name'"
+  local pid; pid=$(cat "$d/pid")
+  if kill -0 "$pid" 2>/dev/null; then
+    # setsid made the compositor a group leader: its clients go with it.
+    kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid"
+    for _ in $(seq 30); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+    kill -0 "$pid" 2>/dev/null && kill -KILL -- "-$pid" 2>/dev/null
+  fi
+  rm -rf "$d"
+  echo "wlnest: '$name' down"
+}
+
+sub=${1:-}
+[[ -n "$sub" ]] || { sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+shift
+case "$sub" in
+  up) cmd_up "$@" ;;
+  ls) cmd_ls ;;
+  -h|--help|help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//' ;;
+  env|run|shot|type|msg|log|down)
+    set +e; parse_name "$@"; s=$?; set -e
+    shift "$s"
+    "cmd_$sub" "$@" ;;
+  *) die "unknown command $sub (wlnest help)" ;;
+esac
